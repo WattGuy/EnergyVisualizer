@@ -1,0 +1,208 @@
+/* ---
+Global Styles
+--- */
+body {
+    background-color: #222;
+    color: #f0f0f0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+    overflow: hidden; 
+    margin: 0;
+    padding: 0;
+}
+
+/* ---
+Layout (Sidebar & Content)
+--- */
+.container {
+    display: flex;
+    height: 100vh;
+    width: 100vw;
+}
+
+.sidebar {
+    width: 300px;
+    flex-shrink: 0;
+    padding: 20px;
+    background-color: #1a1a1a;
+    border-right: 1px solid #333;
+    overflow-y: auto;
+    height: 100vh;
+    box-sizing: border-box; /* Include padding in height */
+}
+
+.content {
+    flex-grow: 1;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden; /* Prevent content from overflowing */
+}
+
+/* ---
+Sidebar Components
+--- */
+.sidebar-header {
+    border-bottom: 1px solid #444;
+    padding-bottom: 5px;
+    margin-top: 20px;
+    margin-bottom: 10px;
+}
+
+.label {
+    display: block;
+    margin-top: 10px;
+    margin-bottom: 5px;
+    font-size: 0.9rem;
+    color: #aaa;
+}
+
+.sidebar-input {
+    width: 100%;
+    background-color: #333;
+    color: #f0f0f0;
+    border: 1px solid #555;
+    border-radius: 4px;
+    padding: 8px;
+    box-sizing: border-box; /* Important for padding */
+}
+
+/* Fix for number input spinners */
+input[type=number] {
+    -moz-appearance: textfield;
+}
+input[type=number]::-webkit-inner-spin-button,
+input[type=number]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+
+
+.duo-container {
+    display: flex;
+    gap: 10px;
+}
+.duo-left, .duo-right { 
+    width: 50%; 
+}
+
+.sidebar-slider {
+    width: 100%;
+}
+
+/* ---
+Tab Styles
+--- */
+.tabs-container {
+    flex-shrink: 0; /* Prevent tabs from shrinking */
+    background-color: #1a1a1a;
+    border-bottom: 1px solid #333;
+    display: flex;
+}
+
+.tab-type {
+    background-color: #1a1a1a;
+    color: #888;
+    border: 0;
+    padding: 10px 15px;
+    border-bottom: 2px solid transparent;
+    cursor: pointer;
+    transition: all 0.3s ease;
+}
+
+.tab-type:hover {
+    background-color: #2a2a2a;
+}
+
+.tab-type-selected {
+    background-color: #2a2a2a;
+    color: #00aaff;
+    border-bottom: 2px solid #00aaff;
+}
+
+/* ---
+Upload Component
+--- */
+.upload-box {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    border: 2px dashed #444;
+    padding: 20px;
+    border-radius: 5px;
+    text-align: center;
+    transition: all 0.3s ease;
+}
+.upload-box:hover {
+    border-color: #00aaff;
+    background-color: #2a2a2a;
+}
+.upload-box a {
+    color: #00aaff;
+    text-decoration: none;
+}
+
+/* ---
+Graph & Overlays
+--- */
+
+/* This container holds the graph AND the overlays */
+#loading-graph {
+    flex-grow: 1; /* Take remaining height */
+    position: relative;
+    width: 100%;
+    height: 100%; /* Fallback for flex */
+    min-height: 200px; /* Ensure it's never 0 */
+}
+
+/* Base overlay style */
+.loading-overlay, .error-overlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 1000;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    flex-direction: column;
+    text-align: left;
+    backdrop-filter: blur(5px);
+}
+
+/* Loading Spinner */
+.loading-overlay {
+    background-color: rgba(0, 0, 0, 0.7);
+}
+
+.loading-spinner {
+    width: 60px;
+    height: 60px;
+    border: 5px solid #fff;
+    border-top-color: #00aaff;
+    border-radius: 50%;
+    animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+    to { transform: rotate(360deg); }
+}
+
+/* Error Overlay */
+.error-overlay {
+    background-color: rgba(220, 53, 69, 0.8);
+    color: #ffffff;
+    padding: 20px;
+    box-sizing: border-box;
+}
+.error-overlay h3 {
+    margin-top: 0;
+}
+.error-overlay pre {
+    white-space: pre-wrap; /* Wrap long error messages */
+    word-break: break-all;
+    background-color: rgba(0,0,0,0.2);
+    padding: 10px;
+    border-radius: 4px;
+}
+
