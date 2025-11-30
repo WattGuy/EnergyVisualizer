@@ -1,322 +1,187 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-
-import Graph from './Graph'; 
-import './styles.css'; 
+import Graph from './Graph';
+import './styles.css';
 
 function App() {
-  const [configDir, setConfigDir] = useState('');
   const [screenFile, setScreenFile] = useState('');
   const [mapFile, setMapFile] = useState('');
-
-  // (!!!) ФИКС БАГА "гонки состояний"
-  const [isConfigLoaded, setIsConfigLoaded] = useState(false); 
-
-  const [mapData, setMapData] = useState({ encoded_image: null, map_error: null });
-  
+  const [mapData, setMapData] = useState({ encoded_image: null });
   const [processedData, setProcessedData] = useState({ error: null });
-  const [isLoading, setIsLoading] = useState(true);
-
+  const [isLoading, setIsLoading] = useState(false);
   const [activeTab, setActiveTab] = useState('tab-regions');
-  
-  const [settings, setSettings] = useState({
+
+  const [localSettings, setLocalSettings] = useState({
     map_x_min: -80, map_x_max: 80,
     map_z_min: -40, map_z_max: 40,
     screen_x_offset: 0, screen_z_offset: 2.25,
-    region_opacity: 0.5, show_labels: true,
-    heatmap_x_offset: 0, heatmap_z_offset: 1.25,
-    heatmap_opacity: 0.7, cell_size: 2,
+    region_opacity: 0.6, show_labels: true,
+    heatmap_x_offset: 0, heatmap_z_offset: 0,
+    heatmap_opacity: 0.7, cell_size: 1,
+    driver_radius: 11,
+    colorize_drivers: true,
   });
 
-  // ---
-  // (2) Обработчики событий
-  // ---
+  const [activeSettings, setActiveSettings] = useState(localSettings);
+  const [isDirty, setIsDirty] = useState(false);
+  const [loadedCellSize, setLoadedCellSize] = useState(null);
 
   const handleSettingChange = (key, value, isNumeric = false, isCheckbox = false) => {
     let finalValue = isCheckbox ? value.target.checked : value.target.value;
-    if (isNumeric) {
-      finalValue = parseFloat(finalValue) || 0;
+    if (isNumeric) finalValue = parseFloat(finalValue) || 0;
+    setLocalSettings(prev => ({ ...prev, [key]: finalValue }));
+    setIsDirty(true);
+  };
+
+  const handleApplyClick = () => {
+    setActiveSettings(localSettings);
+    setIsDirty(false);
+    if (localSettings.cell_size !== loadedCellSize || !processedData.regions_data) {
+      loadData(localSettings.cell_size);
     }
-    setSettings(prev => ({ ...prev, [key]: finalValue }));
   };
 
   const handleFileChange = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
-
+    setIsLoading(true);
     const reader = new FileReader();
     reader.onload = async (event) => {
       const contentsBase64 = event.target.result.split(',')[1];
       try {
-        const new_path = await invoke('save_file_async', { 
-            configDir, 
-            contentsBase64: contentsBase64 
-        });
-        setScreenFile(new_path); 
-        // (!!!) Файл изменился, надо перезагрузить конфиг
-        setIsConfigLoaded(false); 
-        fetchConfig(); // Перезагружаем конфиг
-
-      } catch (error) {
-        setProcessedData({ error: `Ошибка сохранения: ${error}` });
-      }
+        const path = await invoke('save_file_async', { configDir: '', contentsBase64 });
+        setScreenFile(path);
+        loadData(localSettings.cell_size, path);
+      } catch (err) { setProcessedData({ error: `Save Err: ${err}` }); setIsLoading(false); }
     };
     reader.readAsDataURL(file);
   };
-  
-  const handleMapChange = async (e) => {
-    const newMapFile = e.target.value;
-    setMapFile(newMapFile);
-    
-    setIsLoading(true);
-    try {
-      const data = await invoke('load_map_as_base64_async', { mapPath: newMapFile });
-      setMapData(data);
-      // (!!!) 'loadAndProcessData' среагирует на изменение 'mapData'
-    } catch (error) {
-      //setProcessedData({ error: `Ошибка загрузки карты: ${error}` });
-      //setIsLoading(false);
-    }
+
+  const handleMapChange = (e) => {
+    const path = e.target.value;
+    setMapFile(path);
+    invoke('load_map_as_base64_async', { mapPath: path }).then(setMapData).catch(()=>{});
   };
 
-  // ---
-  // (3) Жизненный цикл (useEffect)
-  // ---
-
-  // (!!!) Загрузчик конфига
-  const fetchConfig = useCallback(async () => {
-    console.log("[App] Запуск 'fetchConfig'...");
-    setIsLoading(true);
-    setProcessedData({ error: null }); // Сбрасываем старые ошибки
-    try {
-      const [initScreenFile, initMapFile] = await invoke('get_initial_config');
-      // (!!!) ИСПРАВЛЕНИЕ: Проверяем, что строка не пустая, прежде чем делать substring
-      if (initScreenFile && initScreenFile.includes('/')) {
-        setConfigDir(initScreenFile.substring(0, initScreenFile.lastIndexOf('/')));
-      }
-      setScreenFile(initScreenFile);
-      setMapFile(initMapFile);
-      
-      const data = await invoke('load_map_as_base64_async', { mapPath: initMapFile });
-      setMapData(data);
-
-      setIsConfigLoaded(true); // (!!!) Конфиг готов!
-
-    } catch (error) {
-      setProcessedData({ error: `Ошибка загрузки конфига: ${error}` });
-      setIsLoading(false);
-    }
-  }, []); // (!!!) Убрана зависимость 'setConfigDir'
-
-  // (Запускается 1 раз при старте)
-  useEffect(() => {
-    fetchConfig();
-  }, [fetchConfig]);
-
-  // (!!!) Обработчик данных
-  // (!!!) ИСПРАВЛЕНИЕ ЛАГОВ (№3):
-  // Мы "деструктурируем" settings ЗДЕСЬ, чтобы 'useCallback'
-  // зависел только от переменных, нужных Rust, а не от всего 'settings'
-  const { 
-    cell_size, map_x_min, map_x_max, map_z_min, map_z_max 
-  } = settings;
-
-  const loadAndProcessData = useCallback(async () => {
-    // (!!!) ФИКС БАГА: Ждем, пока конфиг (screenFile) будет загружен
-    if (!isConfigLoaded || !screenFile) {
-      console.log("[App] Пропуск 'loadAndProcessData', конфиг не готов...");
-      return; // Просто выходим, не показывая ошибку
-    }
-
-    // (!!!) Ждем, пока карта (mapData) будет загружена
-    /*if (!mapData.encoded_image && !mapData.map_error) {
-      console.log("[App] Пропуск 'loadAndProcessData', карта не готова...");
-      return; // Просто выходим
-    }
-
-     */
-    // (!!!) Если карта не загрузилась, показываем ошибку карты
-    // if (mapData.map_error) {
-    //   setProcessedData({ error: mapData.map_error });
-    //   setIsLoading(false);
-    //   return;
-    // }
-
-    console.log("[App] Запуск 'loadAndProcessData'...");
+  const loadData = useCallback(async (cellSize, fileOverride = null) => {
+    const fileToLoad = fileOverride || screenFile;
+    if (!fileToLoad) return;
     setIsLoading(true);
     try {
-      const data = await invoke('load_and_process_data_async', {
-        screenFile,
-        cellSize: cell_size,     // (!!!) Используем 'cell_size'
-        mapXMin: map_x_min,      // (!!!) ...
-        mapXMax: map_x_max,      // (!!!) ...
-        mapZMin: map_z_min,      // (!!!) ...
-        mapZMax: map_z_max,      // (!!!) ...
-      });
+      const data = await invoke('load_and_process_data_async', { screenFile: fileToLoad, cellSize });
       setProcessedData(data);
-    } catch (error) {
-      setProcessedData({ error: `Критическая ошибка Rust: ${error}` });
-    }
+      setLoadedCellSize(cellSize);
+
+      if (fileOverride && data.regions_data && data.regions_data.bounds) {
+        const b = data.regions_data.bounds;
+        const newSets = {
+          ...localSettings,
+          map_x_min: b.min_x, map_x_max: b.max_x,
+          map_z_min: b.min_z, map_z_max: b.max_z
+        };
+        setLocalSettings(newSets);
+        setActiveSettings(newSets);
+      }
+    } catch (e) { setProcessedData({ error: `Load Err: ${e}` }); }
     setIsLoading(false);
-  }, [
-      isConfigLoaded, 
-      screenFile, 
-      mapData, // (!!!) Зависим от карты
-      // (!!!) ФИКС ЛАГОВ (№3): 'loadAndProcessData' теперь
-      // перезапускается, ТОЛЬКО если изменятся эти 5 переменных
-      cell_size, 
-      map_x_min, 
-      map_x_max, 
-      map_z_min, 
-      map_z_max
-  ]);
+  }, [screenFile, localSettings]);
 
-  // (Запускается, когда конфиг готов или триггеры меняются)
   useEffect(() => {
-    loadAndProcessData();
-  }, [loadAndProcessData]);
+    invoke('get_initial_config').then(([s, m]) => {
+      if(s) { setScreenFile(s); loadData(localSettings.cell_size, s); }
+      if(m) { setMapFile(m); invoke('load_map_as_base64_async', { mapPath: m }).then(setMapData); }
+    }).catch(()=>{});
+  }, []);
 
-  console.log("" + mapData.encoded_image)
-  console.log("" + mapData.map_error)
+  const stats = useMemo(() => {
+    if (!processedData.regions_data) return "Нет данных";
+    const total = processedData.regions_data.players_df.length;
+    const drivers = processedData.regions_data.players_df.filter(p => p.driver).length;
+    return `Игроков: ${total} (Вод: ${drivers})`;
+  }, [processedData]);
 
-  // (!!!) Пропсы для 'Graph'
-  const styleProps = useMemo(() => ({
+  const isBtnActive = isDirty || !processedData.regions_data;
+
+  // ВАЖНО: graphProps создается ТОЛЬКО когда меняется activeSettings
+  // Движение ползунков меняет localSettings -> этот useMemo НЕ срабатывает -> Graph НЕ рендерится.
+  const graphProps = useMemo(() => ({
     tab: activeTab,
-    mapData: mapData,
-    // (!!!) ФИКС ЛАГОВ (№3):
-    // Передаем 'settings' целиком. 'Graph.jsx' будет
-    // использовать 'useMemo' или 'useEffect' для разделения
-    // "тяжелых" и "легких" обновлений.
-    ...settings // Передаем все настройки
-  }), [activeTab, mapData, settings]);
+    mapData,
+    ...activeSettings // <-- Используем ACTIVE, а не local
+  }), [activeTab, mapData, activeSettings]);
 
-  // ---
-  // (4) Рендеринг (Return)
-  // ---
   return (
-    <div className="container">
-      <div className="sidebar">
-        <h2>Настройки</h2>
-        
-        <h4 className="sidebar-header">Файлы</h4>
-        <label className="label">Снимок регионов (screen.yml)</label>
-        <div className="upload-box">
-          <input type="file" id="file-upload" accept=".yml,.yaml" onChange={handleFileChange} style={{display: 'none'}} />
-          <label htmlFor="file-upload" style={{cursor: 'pointer', color: '#00aaff'}}>
-             {screenFile ? `Текущий: ${screenFile.split(/[\\/]/).pop()}` : "Нажмите для выбора .yml"}
-          </label>
-        </div>
-        
-        <label className="label">Изображение карты (map.png)</label>
-        <input 
-          id="map-input" 
-          type="text" 
-          className="sidebar-input" 
-          value={mapFile}
-          onChange={handleMapChange} 
-        />
+      <div className="container">
+        <button
+            onClick={handleApplyClick}
+            className={`floating-update-btn ${isBtnActive ? 'active' : ''}`}
+            disabled={isLoading}
+        >
+          {isLoading ? "..." : "↻ Обновить"}
+        </button>
 
-        <h4 className="sidebar-header">Размер карты (секции)</h4>
-        <label className="label">X (Min / Max)</label>
-        <div className="duo-container">
-          <input id="map-x-min-input" value={settings.map_x_min} onChange={v => handleSettingChange('map_x_min', v, true)} type="number" className="sidebar-input duo-left" />
-          <input id="map-x-max-input" value={settings.map_x_max} onChange={v => handleSettingChange('map_x_max', v, true)} type="number" className="sidebar-input duo-right" />
-        </div>
-        <label className="label">Z (Min / Max)</label>
-        <div className="duo-container">
-          <input id="map-z-min-input" value={settings.map_z_min} onChange={v => handleSettingChange('map_z_min', v, true)} type="number" className="sidebar-input duo-left" />
-          <input id="map-z-max-input" value={settings.map_z_max} onChange={v => handleSettingChange('map_z_max', v, true)} type="number" className="sidebar-input duo-right" />
-        </div>
-        
-        <h4 className="sidebar-header">Настройки "Карта регионов"</h4>
-        <label className="label">Отступ по X</label>
-        <input id='screen-x-offset-input' value={settings.screen_x_offset} onChange={v => handleSettingChange('screen_x_offset', v, true)} type='number' step={0.25} className="sidebar-input" />
-        <label className="label">Отступ по Z</label>
-        <input id='screen-z-offset-input' value={settings.screen_z_offset} onChange={v => handleSettingChange('screen_z_offset', v, true)} type='number' step={0.25} className="sidebar-input" />
-
-        <label className="label">Прозрачность регионов (0.0 - 1.0)</label>
-         <input 
-           type="range" min="0" max="1" step="0.05" 
-           id="region-opacity-slider"
-           value={settings.region_opacity}
-           onChange={v => handleSettingChange('region_opacity', v, true)}
-           className="sidebar-slider"
-        />
-        
-        <div style={{marginTop: '10px'}}>
-          <input 
-            type="checkbox" id="show-labels-check"
-            checked={settings.show_labels}
-            onChange={v => handleSettingChange('show_labels', v, false, true)}
-          />
-          <label htmlFor="show-labels-check" className="label" style={{display: 'inline-block', marginLeft: '5px', marginTop: 0}}> Показывать ID регионов</label>
-        </div>
-        
-        <h4 className="sidebar-header">Настройки "Тепловая карта"</h4>
-        <label className="label">Отступ по X</label>
-        <input id='heatmap-x-offset-input' value={settings.heatmap_x_offset} onChange={v => handleSettingChange('heatmap_x_offset', v, true)} type='number' step={0.25} className="sidebar-input" />
-        <label className="label">Отступ по Z</label>
-        <input id='heatmap-z-offset-input' value={settings.heatmap_z_offset} onChange={v => handleSettingChange('heatmap_z_offset', v, true)} type='number' step={0.25} className="sidebar-input" />
-
-        <label className="label">Прозрачность (0.0 - 1.0)</label>
-         <input 
-           type="range" min="0" max="1" step="0.05" 
-           id="heatmap-opacity-slider"
-           value={settings.heatmap_opacity}
-           onChange={v => handleSettingChange('heatmap_opacity', v, true)}
-           className="sidebar-slider"
-        />
-
-         <label className="label">Размер ячейки (группировка)</label>
-         <input 
-           id="cell-size-input" 
-           value={settings.cell_size} 
-           onChange={v => handleSettingChange('cell_size', v, true)} 
-           type="number" min="1" step="1" className="sidebar-input"
-        />
-
-      </div>
-      
-      <div className="content">
-        <div className="tabs-container">
-          <button 
-            className={`tab-type ${activeTab === 'tab-regions' ? 'tab-type-selected' : ''}`}
-            onClick={() => setActiveTab('tab-regions')}
-          >
-            Карта регионов
-          </button>
-          <button 
-            className={`tab-type ${activeTab === 'tab-heatmap' ? 'tab-type-selected' : ''}`}
-            onClick={() => setActiveTab('tab-heatmap')}
-          >
-            Тепловая карта
-          </button>
-        </div>
-        
-        <div id="loading-graph">
-          
-          {isLoading && (
-            <div className="loading-overlay">
-              <div className="loading-spinner"></div>
+        <div className="sidebar">
+          <h2>Visualizer</h2>
+          <div className="upload-box">
+            <input type="file" id="f" onChange={handleFileChange} style={{display:'none'}} />
+            <label htmlFor="f" className="label btn">Загрузить YAML</label>
+            <div style={{fontSize: '11px', color: '#888', marginTop: 5, textAlign: 'center'}}>
+              {screenFile ? screenFile.split(/[\\/]/).pop() : "Файл не выбран"}
             </div>
-          )}
-          
-          {processedData.error && (
-             <div className="error-overlay">
-               <h3>Произошла ошибка:</h3>
-               <pre>{processedData.error}</pre>
-             </div>
-          )}
+          </div>
 
-          <Graph 
-            processedData={processedData} 
-            styleProps={styleProps} 
-          />
+          <div style={{background: '#222', padding: 8, borderRadius: 6, margin: '10px 0', fontSize: '11px', border: '1px solid #444'}}>
+            <div style={{color: '#0f0'}}>{stats}</div>
+          </div>
+
+          <label className="label">Карта (фон)</label>
+          <input className="sidebar-input" value={mapFile} onChange={handleMapChange} />
+
+          <h4 className="sidebar-header">Координаты Картинки</h4>
+          <div className="duo-container">
+            <input type="number" step="0.1" value={localSettings.map_x_min} onChange={v => handleSettingChange('map_x_min', v, true)} className="sidebar-input duo-left" placeholder="Min X"/>
+            <input type="number" step="0.1" value={localSettings.map_x_max} onChange={v => handleSettingChange('map_x_max', v, true)} className="sidebar-input duo-right" placeholder="Max X"/>
+          </div>
+          <div className="duo-container">
+            <input type="number" step="0.1" value={localSettings.map_z_min} onChange={v => handleSettingChange('map_z_min', v, true)} className="sidebar-input duo-left" placeholder="Min Z"/>
+            <input type="number" step="0.1" value={localSettings.map_z_max} onChange={v => handleSettingChange('map_z_max', v, true)} className="sidebar-input duo-right" placeholder="Max Z"/>
+          </div>
+
+          <h4 className="sidebar-header" style={{marginTop: 15}}>Смещение</h4>
+          <div className="duo-container">
+            <input type="number" step="0.1" value={localSettings.screen_x_offset} onChange={v => handleSettingChange('screen_x_offset', v, true)} className="sidebar-input duo-left" />
+            <input type="number" step="0.1" value={localSettings.screen_z_offset} onChange={v => handleSettingChange('screen_z_offset', v, true)} className="sidebar-input duo-right" />
+          </div>
+
+          <h4 className="sidebar-header" style={{marginTop: 15}}>Вид</h4>
+
+          <div style={{marginBottom: '5px'}}>
+            <input type="checkbox" checked={localSettings.colorize_drivers} onChange={e => handleSettingChange('colorize_drivers', e, false, true)} />
+            <span style={{color:'white', marginLeft:5}}>Раскраска водителей</span>
+          </div>
+
+          <label className="label">Радиус водителя</label>
+          <input type="number" value={localSettings.driver_radius} onChange={v => handleSettingChange('driver_radius', v, true)} className="sidebar-input" />
+
+          <label className="label">Прозрачность сетки</label>
+          <input type="range" min="0" max="1" step="0.05" value={localSettings.region_opacity}
+                 onChange={e => handleSettingChange('region_opacity', e, true)}
+                 className="sidebar-slider" />
+
+          <div style={{marginTop: 10}}>
+            <input type="checkbox" checked={localSettings.show_labels} onChange={e => handleSettingChange('show_labels', e, false, true)} />
+            <span style={{color:'white', marginLeft:5}}>ID Регионов</span>
+          </div>
+        </div>
+
+        <div className="content">
+          <div id="loading-graph">
+            {isLoading && <div className="loading-overlay"><div className="loading-spinner"></div></div>}
+            {processedData.error && <div className="error-overlay">{processedData.error}</div>}
+            <Graph processedData={processedData} styleProps={graphProps} />
+          </div>
         </div>
       </div>
-    </div>
   );
 }
-
 export default App;
-

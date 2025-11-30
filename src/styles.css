@@ -5,7 +5,7 @@ body {
     background-color: #222;
     color: #f0f0f0;
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
-    overflow: hidden; 
+    overflow: hidden;
     margin: 0;
     padding: 0;
 }
@@ -81,8 +81,8 @@ input[type=number]::-webkit-outer-spin-button {
     display: flex;
     gap: 10px;
 }
-.duo-left, .duo-right { 
-    width: 50%; 
+.duo-left, .duo-right {
+    width: 50%;
 }
 
 .sidebar-slider {
@@ -206,3 +206,35 @@ Graph & Overlays
     border-radius: 4px;
 }
 
+.floating-update-btn {
+    position: absolute;
+    bottom: 20px;
+    right: 20px;
+    background: #444; /* Серый по умолчанию */
+    color: #aaa;
+    border: none;
+    border-radius: 50px;
+    padding: 12px 24px;
+    font-size: 16px;
+    font-weight: bold;
+    cursor: pointer;
+    box-shadow: 0 4px 10px rgba(0,0,0,0.5);
+    transition: all 0.2s;
+    z-index: 1000;
+}
+
+/* Когда кнопка активна (есть изменения) - она синяя */
+.floating-update-btn.active {
+    background: #007acc;
+    color: white;
+    box-shadow: 0 0 15px rgba(0, 122, 204, 0.5);
+}
+
+.floating-update-btn.active:hover {
+    background: #0094f5;
+    transform: scale(1.05);
+}
+
+.notifier-note {
+    display: none;
+}

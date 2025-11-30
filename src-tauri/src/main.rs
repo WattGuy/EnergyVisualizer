@@ -1,11 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use tauri::Manager;
-
 mod models;
 
+use tauri::Manager;
 use models::*;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::error::Error;
 use std::fs::File;
 use std::io::Read;
@@ -18,7 +19,7 @@ use polars::prelude::*;
 use serde::{ Serialize };
 use base64::{ Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD };
 
-use crate::models::dataframe::ToDataFrameVec;
+use crate::models::ToDataFrameVec;
 
 const APP_NAME: &str = "EnergyVisualizer";
 const APP_AUTHOR: &str = "WattGuy";
@@ -39,555 +40,307 @@ pub struct MapData {
 
 fn main() {
     tauri::Builder::default()
-        .setup(|app| {
-            // Опционально: автоматическое открытие DevTools в debug-режиме
-            #[cfg(debug_assertions)]
-            {
-                if let Some(_window) = app.get_window("main") {
-                    // Ошибка была здесь. Закомментировано для исправления сборки.
-                    // Если вам нужны devtools, используйте правую кнопку мыши в приложении -> Inspect
-                    // _window.open_devtools();
-                }
-            }
-            Ok(())
-        })
-        // Здесь регистрируйте ваши команды
-        // .invoke_handler(tauri::generate_handler![process_regions_data_rust_wrapper])
+        .manage(Arc::new(RwLock::new(AppState::default())))
+        .invoke_handler(tauri::generate_handler![
+            get_initial_config,
+            save_file_async,
+            load_map_as_base64_async,
+            load_and_process_data_async
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
 
+fn get_config_dir() -> PathBuf {
+    let app_info = AppInfo { name: APP_NAME, author: APP_AUTHOR };
+    app_root(AppDataType::UserConfig, &app_info).unwrap_or_else(|_| std::env::temp_dir())
+}
 
 #[tauri::command]
 fn get_initial_config() -> (String, String) {
-    let app_info = AppInfo { name: APP_NAME, author: APP_AUTHOR };
-    let config_dir = app_root(AppDataType::UserConfig, &app_info).unwrap_or_else(|_|
-        PathBuf::from(".")
-    );
-    let app_dir = app_root(AppDataType::UserConfig, &app_info).unwrap_or_else(|_|
-        PathBuf::from(".")
-    );
-
+    let config_dir = get_config_dir();
     std::fs::create_dir_all(&config_dir).ok();
-
     let screen_file = init_resource(&config_dir, DEFAULT_SCREEN_NAME, "screen.yml");
     let map_file = init_resource(&config_dir, DEFAULT_MAP_NAME, "map.png");
-
     (screen_file.to_string_lossy().to_string(), map_file.to_string_lossy().to_string())
 }
 
 #[tauri::command]
-async fn save_file_async(configDir: String, contentsBase64: String) -> Result<String, String> {
-    let save_path = Path::new(&configDir).join(DEFAULT_SCREEN_NAME);
-    let bytes = BASE64_STANDARD.decode(&contentsBase64).map_err(|e| e.to_string())?;
-    let yaml_content = String::from_utf8(bytes).map_err(|e| e.to_string())?;
-
-    std::fs::write(&save_path, yaml_content).map_err(|e| e.to_string())?;
+async fn save_file_async(config_dir: String, contents_base64: String) -> Result<String, String> {
+    let target_dir = if config_dir.trim().is_empty() || config_dir == "." { get_config_dir() } else { PathBuf::from(&config_dir) };
+    let save_path = target_dir.join(DEFAULT_SCREEN_NAME);
+    let clean_base64 = if let Some(idx) = contents_base64.find(',') { &contents_base64[idx+1..] } else { &contents_base64 };
+    let bytes = BASE64_STANDARD.decode(clean_base64).map_err(|e| e.to_string())?;
+    std::fs::write(&save_path, bytes).map_err(|e| e.to_string())?;
     Ok(save_path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
-async fn load_map_as_base64_async(
-    state: tauri::State<'_, Arc<RwLock<AppState>>>,
-    map_path: String
-) -> Result<MapData, String> {
-    let result = load_map_data_internal(&map_path).unwrap_or_else(|e| MapData {
-        encoded_image: None,
-        map_error: Some(e.to_string()),
-    });
-
-    println!("{:?}", result.map_error);
-
+async fn load_map_as_base64_async(state: tauri::State<'_, Arc<RwLock<AppState>>>, map_path: String) -> Result<MapData, String> {
+    let result = load_map_data_internal(&map_path).unwrap_or_else(|e| MapData { encoded_image: None, map_error: Some(e.to_string()) });
     let mut app_state = state.write().await;
     app_state.map_data = result.clone();
-
     Ok(result)
 }
 
 #[tauri::command]
 async fn load_and_process_data_async(
     state: tauri::State<'_, Arc<RwLock<AppState>>>,
-    screenFile: String,
-    cellSize: u32,
-    mapXMin: i32,
-    mapXMax: i32,
-    mapZMin: i32,
-    mapZMax: i32
+    screen_file: String, cell_size: u32
 ) -> Result<ProcessedData, String> {
+    println!(">>> [Start] Loading: {}", screen_file);
     let processing_task = tokio::task::spawn_blocking(move || {
-        let yaml_content = std::fs::read_to_string(&screenFile)?;
-        let data: AppData = serde_yaml::from_str(&yaml_content)?;
+        let yaml_content = std::fs::read_to_string(&screen_file).map_err(|e| format!("Read Error: {}", e))?;
+        let data: AppData = serde_yaml::from_str(&yaml_content).map_err(|e| format!("YAML Error: {}", e))?;
 
         let regions_data = process_regions_data_rust(&data)?;
-        let heatmap_data = process_heatmap_data_rust(
-            &data,
-            mapXMin,
-            mapXMax,
-            mapZMin,
-            mapZMax,
-            cellSize
-        )?;
+        let b = &regions_data.bounds;
 
-        let result = ProcessedData {
-            regions_data: Some(regions_data),
-            heatmap_data: Some(heatmap_data),
-            error: None,
-        };
+        let d_count = regions_data.players_df.iter().filter(|p| p.driver).count();
+        println!(">>> Players: {}, Drivers found: {}, Bounds: X=[{}..{}]", regions_data.players_df.len(), d_count, b.min_x, b.max_x);
 
-        Ok(result) as Result<ProcessedData, Box<dyn std::error::Error + Send + Sync>>
+        let heatmap_data = if cell_size > 0 {
+            process_heatmap_data_rust(&regions_data.players_df, b.min_x, b.max_x, b.min_z, b.max_z, cell_size)?
+        } else { ProcessedHeatmapData::default() };
+
+        Ok(ProcessedData { regions_data: Some(regions_data), heatmap_data: Some(heatmap_data), error: None })
+            as Result<ProcessedData, Box<dyn std::error::Error + Send + Sync>>
     });
 
     let result = match processing_task.await {
-        Ok(Ok(data)) => {
-            data
-        }
-
-        Ok(Err(e)) => {
-            let err_msg = format!("Ошибка при обработке данных: {}", e);
-            println!("[Processor] {}", err_msg);
-            ProcessedData { error: Some(err_msg), ..Default::default() }
-        }
-
-        Err(e) => {
-            let err_msg = format!("Ошибка потока обработки: {}", e);
-            println!("[Processor] {}", err_msg);
-            ProcessedData { error: Some(err_msg), ..Default::default() }
-        }
+        Ok(Ok(data)) => data,
+        Ok(Err(e)) => ProcessedData { error: Some(format!("{}", e)), ..Default::default() },
+        Err(e) => ProcessedData { error: Some(format!("Panic: {}", e)), ..Default::default() }
     };
 
     let mut app_state = state.write().await;
     app_state.processed_data = result.clone();
-
     Ok(result)
 }
 
-
 fn init_resource(config_dir: &Path, def_name: &str, def_path: &str) -> PathBuf {
     let res = config_dir.join(def_name);
-    if res.exists() {
-        res
-    } else {
-        PathBuf::from(def_path)
-    }
+    if res.exists() { res } else { PathBuf::from(def_path) }
 }
 
 fn load_map_data_internal(map_path: &str) -> Result<MapData, String> {
-    let mut file = File::open(map_path).map_err(|e|
-        format!("!!! ОШИБКА Карты: Файл '{}' не найден. {}", map_path, e)
-    )?;
-
+    let mut file = File::open(map_path).map_err(|e| e.to_string())?;
     let mut buffer = Vec::new();
     file.read_to_end(&mut buffer).map_err(|e| e.to_string())?;
-
-    let encoded_image = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&buffer));
-
-    Ok(MapData {
-        encoded_image: Some(encoded_image),
-        map_error: None,
-    })
+    Ok(MapData { encoded_image: Some(format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&buffer))), map_error: None })
 }
 
-
-fn parse_coords(coord_str: &str) -> Result<(i32, i32), Box<dyn Error + Send + Sync>> {
+fn parse_coords_f64(coord_str: &str) -> Option<(f64, f64)> {
     let parts: Vec<&str> = coord_str.split(',').collect();
-    if parts.len() != 2 {
-        return Err(format!("Неверный формат координат: {}", coord_str).into());
-    }
-    let x = parts[0].trim().parse::<i32>()?;
-    let z = parts[1].trim().parse::<i32>()?;
-    Ok((x, z))
+    if parts.len() < 2 { return None; }
+    let c1 = parts[0].trim().trim_start_matches('[');
+    let c2 = parts[1].trim().trim_end_matches(']');
+    let x = c1.parse::<f64>().ok()?;
+    let z = c2.parse::<f64>().ok()?;
+    Some((x, z))
 }
 
-fn parse_player(
-    player_str: &str,
-    region_id: &str
-) -> Result<PlayerPoint, Box<dyn Error + Send + Sync>> {
-    let parts: Vec<&str> = player_str.splitn(2, ',').collect();
-    if parts.len() < 2 {
-        return Err(format!("Неверный формат игрока: {}", player_str).into());
-    }
-
-    let name = parts[0].trim().to_string();
-    let coords_str = parts[1].trim();
-
-    let coords_only = coords_str.trim_start_matches('[').trim_end_matches(']');
-
-    let (x, z) = parse_coords(coords_only)?;
-
-    Ok(PlayerPoint {
-        x,
-        z,
-        id: region_id.to_string(),
-        p_type: "Player".to_string(),
-        label: name.clone(),
-        name: name,
-    })
+fn parse_bool_fuzzy(s: &str) -> bool {
+    let v = s.trim().to_lowercase();
+    v == "true" || v == "yes" || v == "1" || v == "on"
 }
 
-fn process_regions_data_rust(
-    data: &AppData
-) -> Result<ProcessedRegionsData, Box<dyn Error + Send + Sync>> {
-    let mut _sections: Vec<SectionPoint> = Vec::new();
-    let mut _players: Vec<PlayerPoint> = Vec::new();
+fn calculate_color_idx(id: &str) -> usize {
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    let hash = hasher.finish();
+    // Оставляем 0 для прозрачности
+    (hash % 1000) as usize + 1
+}
 
-    // 1. Парсинг данных
-    for (_region_id, _region_data) in &data.regions {
-        let region_id_str = _region_id.to_string();
+// --- LOGIC ---
 
-        if let Some(sections_vec) = &_region_data.sections {
-            for section_str in sections_vec {
-                match parse_coords(section_str) {
-                    Ok((x, z)) => {
-                        _sections.push(SectionPoint {
-                            x,
-                            z,
-                            id: region_id_str.clone(),
-                            p_type: "Section".to_string(),
-                            label: format!("[{}, {}]<br>{}", x, z, region_id_str),
-                        });
-                    }
-                    Err(e) => {
-                        println!(
-                            "    [Регион {}]: Ошибка парсинга секции: {} | {}",
-                            region_id_str, section_str, e
-                        );
+fn process_regions_data_rust(data: &AppData) -> Result<ProcessedRegionsData, Box<dyn Error + Send + Sync>> {
+    let mut _sections = Vec::new();
+    let mut _players = Vec::new();
+
+    if let Some(rm) = &data.regions {
+        for (rid, rdata) in rm {
+            if let Some(s_vec) = &rdata.sections {
+                for s_str in s_vec {
+                    if let Some((x, z)) = parse_coords_f64(s_str) {
+                        _sections.push(SectionPoint { x: x as i32, z: z as i32, id: rid.clone() });
                     }
                 }
             }
-        }
 
-        if let Some(players_vec) = &_region_data.players {
-            for player_str in players_vec {
-                match parse_player(player_str, &region_id_str) {
-                    Ok(player_point) => {
-                        _players.push(player_point);
+            let players_val = &rdata.players;
+            if !players_val.is_null() {
+                if let Some(p_list) = players_val.as_sequence() {
+                    for p_item in p_list {
+                        if let Some(p_str) = p_item.as_str() {
+                            let clean = p_str.replace("[", "").replace("]", "");
+                            let parts: Vec<&str> = clean.split(',').map(|s| s.trim()).collect();
+                            if parts.len() >= 3 {
+                                let name = parts[0].to_string();
+                                if let (Ok(x), Ok(z)) = (parts[1].parse::<f64>(), parts[2].parse::<f64>()) {
+                                    let driver = if parts.len() > 3 { parse_bool_fuzzy(parts[3]) } else { false };
+                                    _players.push(PlayerPoint { x, z, name: name.clone(), id: rid.clone(), driver, label: name });
+                                }
+                            }
+                        }
                     }
-                    Err(e) => {
-                        println!(
-                            "    [Регион {}]: Ошибка парсинга игрока: {} | {}",
-                            region_id_str, player_str, e
-                        );
+                } else if let Some(p_map) = players_val.as_mapping() {
+                    for (key, val) in p_map {
+                        let name = match key.as_str() { Some(s) => s.to_string(), None => "Unknown".into() };
+                        if let Some(s_str) = val.get("section").and_then(|v| v.as_str()) {
+                            if let Some((x, z)) = parse_coords_f64(s_str) {
+                                let driver = val.get("driver").and_then(|v| {
+                                    if let Some(b) = v.as_bool() { Some(b) }
+                                    else if let Some(s) = v.as_str() { Some(parse_bool_fuzzy(s)) }
+                                    else { None }
+                                }).unwrap_or(false);
+                                _players.push(PlayerPoint { x, z, name: name.clone(), id: rid.clone(), driver, label: name });
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    if _sections.is_empty() {
-        return Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "Нет данных секций для построения карты.",
-        )));
-    }
+    if _sections.is_empty() { return Err("No sections found".into()); }
 
-    // 2. Обработка через Polars
-    let sections_df = _sections.to_dataframe()?;
+    let mut min_x = i32::MAX; let mut max_x = i32::MIN;
+    let mut min_z = i32::MAX; let mut max_z = i32::MIN;
 
-    let region_centers_lf = sections_df
-        .clone()
-        .lazy()
-        .group_by(["id"])
-        .agg([col("x").mean().alias("x"), col("z").mean().alias("z")]);
+    for s in &_sections { if s.x < min_x { min_x = s.x; } if s.x > max_x { max_x = s.x; } if s.z < min_z { min_z = s.z; } if s.z > max_z { max_z = s.z; } }
+    for p in &_players { let px = p.x as i32; let pz = p.z as i32; if px < min_x { min_x = px; } if px > max_x { max_x = px; } if pz < min_z { min_z = pz; } if pz > max_z { max_z = pz; } }
+    min_x -= 3; max_x += 3; min_z -= 3; max_z += 3;
 
-    let region_centers_df = region_centers_lf.collect()?;
+    let raw_w = (max_x - min_x + 1) as usize;
+    let raw_h = (max_z - min_z + 1) as usize;
+    let scale_factor = if raw_w > 8192 || raw_h > 8192 { ((raw_w.max(raw_h) as f64) / 8192.0).ceil() as i32 } else { 1 };
 
-    let ids: &ChunkedArray<StringType> = region_centers_df.column("id")?.str()?;
-    let xs: &ChunkedArray<Float64Type> = region_centers_df.column("x")?.f64()?;
-    let zs: &ChunkedArray<Float64Type> = region_centers_df.column("z")?.f64()?;
+    let width = (raw_w as f64 / scale_factor as f64).ceil() as usize;
+    let height = (raw_h as f64 / scale_factor as f64).ceil() as usize;
 
-    let region_centers: Vec<RegionCenter> = ids
-        .into_iter()
-        .zip(xs.into_iter())
-        .zip(zs.into_iter())
-        .filter_map(|((id_opt, x_opt), z_opt)| match (id_opt, x_opt, z_opt) {
-            (Some(id), Some(x), Some(z)) => Some(RegionCenter {
-                id: id.to_string(),
-                x,
-                z,
-            }),
-            _ => None,
-        })
-        .collect();
+    let mut grid = vec![vec![f64::NAN; width]; height];
+    let mut hover = vec![vec![String::new(); width]; height];
 
-    let ranges_df = sections_df
-        .clone()
-        .lazy()
-        .select([
-            col("x").min().alias("min_x"),
-            col("x").max().alias("max_x"),
-            col("z").min().alias("min_z"),
-            col("z").max().alias("max_z"),
-        ])
-        .collect()?;
+    // Собираем все уникальные хеши для палитры
+    let mut used_colors = std::collections::HashSet::new();
 
-    let min_x: i32 = ranges_df.column("min_x")?.get(0)?.try_extract()?;
-    let max_x: i32 = ranges_df.column("max_x")?.get(0)?.try_extract()?;
-    let min_z: i32 = ranges_df.column("min_z")?.get(0)?.try_extract()?;
-    let max_z: i32 = ranges_df.column("max_z")?.get(0)?.try_extract()?;
+    for s in &_sections {
+        // HASH COLOR: Зависит только от имени ID
+        let color_idx = calculate_color_idx(&s.id);
+        used_colors.insert(color_idx);
 
-    // 3. Создание маппинга ID регионов
-    let id_col = sections_df.column("id")?.str()?;
-    let mut region_to_int_id: HashMap<String, i32> = HashMap::new();
-    let mut current_id = 1;
-
-    for id_opt in id_col.into_iter() {
-        if let Some(id_str) = id_opt {
-            region_to_int_id
-                .entry(id_str.to_string())
-                .or_insert_with(|| {
-                    let old_id = current_id;
-                    current_id += 1;
-                    old_id
-                });
-        }
-    }
-    let n_regions = region_to_int_id.len();
-
-    // 4. Подготовка сетки (ИСПРАВЛЕННАЯ ЧАСТЬ)
-    let x_axis: Vec<i32> = (min_x..=max_x).collect();
-    let z_axis: Vec<i32> = (min_z..=max_z).collect();
-
-    // Создаем саму сетку (заполняем нулями)
-    let mut heatmap_grid: Vec<Vec<i32>> = vec![vec![0; x_axis.len()]; z_axis.len()];
-
-    // Создаем карты поиска индекса по координате (HashMap<Coordinate, Index>)
-    let x_map: HashMap<i32, usize> = x_axis
-        .iter()
-        .enumerate()
-        .map(|(i, &val)| (val, i))
-        .collect();
-
-    let z_map: HashMap<i32, usize> = z_axis
-        .iter()
-        .enumerate()
-        .map(|(i, &val)| (val, i))
-        .collect();
-
-    let x_col = sections_df.column("x")?.i32()?;
-    let z_col = sections_df.column("z")?.i32()?;
-
-    // 5. Заполнение сетки
-    for ((x_opt, z_opt), id_opt) in x_col
-        .into_iter()
-        .zip(z_col.into_iter())
-        .zip(id_col.into_iter())
-    {
-        if let (Some(x), Some(z), Some(id)) = (x_opt, z_opt, id_opt) {
-            if let (Some(&z_idx), Some(&x_idx), Some(&region_int_id)) = (
-                z_map.get(&z),            // Теперь z_map существует
-                x_map.get(&x),            // Теперь x_map существует
-                region_to_int_id.get(id),
-            ) {
-                heatmap_grid[z_idx][x_idx] = region_int_id; // Теперь heatmap_grid существует
-            }
+        let c = ((s.x - min_x) / scale_factor) as usize;
+        let r = ((s.z - min_z) / scale_factor) as usize;
+        if r < height && c < width {
+            grid[r][c] = color_idx as f64;
+            hover[r][c] = format!("Регион: {} (X:{}, Z:{})", s.id, s.x, s.z);
         }
     }
 
-    // 6. Генерация цветов
-    let palette = vec![
-        "#636EFA", "#EF553B", "#00CC96", "#AB63FA", "#FFA15A",
-        "#19D3F3", "#FF6692", "#B6E880", "#FF97FF", "#FECB52",
-    ];
+    // Палитра до 1002 цветов (хэш по модулю 1000 + резерв)
+    let max_idx = 1002;
+    let mut colorscale = vec![(0.0, "rgba(0,0,0,0)".into())];
+    let step = 1.0 / (max_idx as f64);
 
-    let mut colorscale: Vec<(f64, String)> = Vec::new();
-    colorscale.push((0.0, "rgba(0, 0, 0, 0)".to_string()));
+    // Для 0-го индекса прозрачность
+    colorscale.push((step * 0.5, "rgba(0,0,0,0)".into()));
 
-    let n_f64 = n_regions as f64;
+    for i in 1..max_idx {
+        // Генерируем цвет на основе индекса (он же хэш)
+        // Это детерминированный хаос
+        let hue = (i as f64 * 137.508 * 5.0) % 360.0; // *5 для большего разброса
 
-    for (i, region_int_id) in (1..=n_regions).enumerate() {
-        let color_str = palette[i % palette.len()].to_string();
-        let id_f64 = region_int_id as f64;
+        // Избегаем оранжевого (20-50), сдвигаем в синий
+        let final_hue = if hue > 25.0 && hue < 55.0 { (hue + 180.0) % 360.0 } else { hue };
 
-        // Нормализация значений для шкалы plotly (0..1)
-        let val_start = (id_f64 - 0.5) / (n_f64 + 1.0);
-        let val_end = (id_f64 + 0.5) / (n_f64 + 1.0);
+        // Разная яркость для соседних индексов
+        let light = 40 + (i % 30);
 
-        if i == 0 {
-            colorscale.push((0.0000001, color_str.clone()));
-        }
-        colorscale.push((val_start, color_str.clone()));
-        colorscale.push((val_end, color_str));
+        let color = format!("hsl({:.1}, 75%, {}%)", final_hue, light);
+
+        let start = (i as f64) / (max_idx as f64);
+        let end = (i as f64 + 1.0) / (max_idx as f64);
+        colorscale.push((start, color.clone()));
+        colorscale.push((end, color));
     }
 
-    let heatmap_data = RegionsHeatmap {
-        x_axis,
-        z_axis,
-        heatmap_grid,
-        colorscale,
-    };
+    let df = _sections.to_dataframe()?;
+    let grouped = df.lazy().group_by(["id"]).agg([col("x").mean(), col("z").mean()]).collect()?;
+    let c_ids = grouped.column("id")?.str()?;
+    let c_xs = grouped.column("x")?.f64()?;
+    let c_zs = grouped.column("z")?.f64()?;
+    let mut centers = Vec::new();
+    for i in 0..c_ids.len() {
+        if let (Some(id), Some(x), Some(z)) = (c_ids.get(i), c_xs.get(i), c_zs.get(i)) {
+            centers.push(RegionCenter{id:id.into(), x, z});
+        }
+    }
+
+    let x_axis = (0..width).map(|i| min_x + (i as i32 * scale_factor)).collect();
+    let z_axis = (0..height).map(|i| min_z + (i as i32 * scale_factor)).collect();
 
     Ok(ProcessedRegionsData {
         players_df: _players,
-        sections_df: _sections,
-        region_centers_df: region_centers,
-        heatmap_data,
+        region_centers_df: centers,
+        heatmap_data: RegionsHeatmap {
+            x_axis, z_axis,
+            heatmap_grid: grid,
+            hovertext_grid: hover,
+            colorscale,
+            zmax: max_idx as f64 // Важно для мэппинга хэшей
+        },
+        bounds: DataBounds { min_x, max_x, min_z, max_z }
     })
 }
 
 fn process_heatmap_data_rust(
-    data: &AppData,
-    map_x_min: i32,
-    map_x_max: i32,
-    map_z_min: i32,
-    map_z_max: i32,
-    cell_size: u32
+    players: &Vec<PlayerPoint>, min_x: i32, max_x: i32, min_z: i32, max_z: i32, cell_size: u32
 ) -> Result<ProcessedHeatmapData, Box<dyn Error + Send + Sync>> {
-    let mut players: Vec<PlayerPoint> = Vec::new();
-
-    for (region_id, region_data) in &data.regions {
-        if let Some(players_vec) = &region_data.players {
-            for player_str in players_vec {
-                if let Ok(player_point) = parse_player(player_str, region_id) {
-                    players.push(player_point);
-                } else {
-                    println!("    [Регион {}]: Ошибка парсинга игрока: {}", region_id, player_str);
-                }
-            }
-        }
-    }
-
-    if players.is_empty() {
-        return Ok(ProcessedHeatmapData::default());
-    }
-
+    if players.is_empty() { return Ok(ProcessedHeatmapData::default()); }
     let df = players.to_dataframe()?;
-
-    std::print!("{}", df.to_string() + "\n");
-    let cell_size_lit = lit(cell_size as i32);
-
-    let df_cells_lf = df
-        .lazy()
-        .with_column(
-            (col("x").floor_div(cell_size_lit.clone()) * cell_size_lit.clone())
-                .alias("cell_x")
-        )
-        .with_column(
-            (col("z").floor_div(cell_size_lit.clone()) * cell_size_lit)
-                .alias("cell_z")
-        );
-
-    let df_cells = df_cells_lf.collect()?;
-
-    let df_grouped = df_cells
-        .lazy()
-        .group_by(["cell_x", "cell_z"])
-        .agg([col("name").implode().alias("names_list"), col("name").count().alias("count")])
+    let cs = lit(cell_size as i32);
+    let grouped = df.lazy()
+        .with_column((col("x").floor_div(cs.clone()) * cs.clone()).alias("cx"))
+        .with_column((col("z").floor_div(cs.clone()) * cs).alias("cz"))
+        .group_by(["cx", "cz"])
+        .agg([col("name").count().alias("cnt"), col("name").implode().alias("names")])
         .collect()?;
 
-    let x_axis: Vec<i32> = (map_x_min..=map_x_max).step_by(cell_size as usize).collect();
-    let z_axis: Vec<i32> = (map_z_min..=map_z_max).step_by(cell_size as usize).collect();
+    let w = ((max_x - min_x) as f64 / cell_size as f64).ceil() as usize + 1;
+    let h = ((max_z - min_z) as f64 / cell_size as f64).ceil() as usize + 1;
+    if w > 8192 || h > 8192 { return Ok(ProcessedHeatmapData::default()); }
 
-    let grid_shape = (z_axis.len(), x_axis.len());
+    let mut grid = vec![vec![f64::NAN; w]; h];
+    let mut hover = vec![vec!["".into(); w]; h];
+    let cxs = grouped.column("cx")?.f64()?;
+    let czs = grouped.column("cz")?.f64()?;
+    let cnts = grouped.column("cnt")?.u32()?;
+    let names = grouped.column("names")?;
+    let mut max_val = 1.0;
 
-    let mut heatmap_grid: Vec<Vec<f64>> = vec![vec![f64::NAN; grid_shape.1]; grid_shape.0];
-    let mut hovertext_grid: Vec<Vec<String>> =
-        vec![vec![String::new(); grid_shape.1]; grid_shape.0];
-
-    let x_map: HashMap<i32, usize> = x_axis
-        .iter()
-        .enumerate()
-        .map(|(i, &x)| (x, i))
-        .collect();
-    let z_map: HashMap<i32, usize> = z_axis
-        .iter()
-        .enumerate()
-        .map(|(i, &z)| (z, i))
-        .collect();
-
-    let cell_xs = df_grouped
-        .column("cell_x")
-        .unwrap()
-        .i32()
-        .expect("Column 'cell_x' not found or wrong type");
-    let cell_zs = df_grouped
-        .column("cell_z")
-        .unwrap()
-        .i32()
-        .expect("Column 'cell_z' not found or wrong type");
-    let counts = df_grouped
-        .column("count")
-        .unwrap()
-        .u32()
-        .expect("Column 'count' not found or wrong type");
-    let names_list_series = df_grouped.column("names_list").expect("Column 'names_list' not found");
-
-    let mut max_count = 1.0f64;
-
-    for i in 0..df_grouped.height() {
-        if let (Some(cell_x), Some(cell_z), Some(count)) =
-            (cell_xs.get(i), cell_zs.get(i), counts.get(i))
-        {
-            if let (Some(&z_idx), Some(&x_idx)) = (z_map.get(&cell_z), x_map.get(&cell_x)) {
-
-                let count_f64 = count as f64;
-                max_count = max_count.max(count_f64);
-
-                heatmap_grid[z_idx][x_idx] = count_f64;
-
-                let names_av = names_list_series.get(i)?;
-
-                let names_joined: String = match names_av {
-                    AnyValue::List(series) => {
-                        series.iter()
-                            .filter_map(|av| {
-                                match av {
-                                    AnyValue::String(s_val) => Some(s_val.to_string()),
-                                    AnyValue::StringOwned(s_val) => Some(s_val.to_string()),
-                                    _ => None
-                                }
-                            })
-                            .collect::<Vec<String>>()
-                            .join(", ")
-                    },
-                    _ => String::new()
+    for i in 0..cxs.len() {
+        if let (Some(cx), Some(cz), Some(cnt)) = (cxs.get(i), czs.get(i), cnts.get(i)) {
+            let c = ((cx as i32 - min_x) / cell_size as i32) as usize;
+            let r = ((cz as i32 - min_z) / cell_size as i32) as usize;
+            if r < h && c < w {
+                grid[r][c] = cnt as f64;
+                if cnt as f64 > max_val { max_val = cnt as f64; }
+                let n_list = match names.get(i) {
+                    Ok(AnyValue::List(s)) => s.iter().filter_map(|v| match v {
+                        AnyValue::String(s) => Some(s.to_string()),
+                        AnyValue::StringOwned(s) => Some(s.to_string()),
+                        _ => None
+                    }).collect::<Vec<_>>().join(", "),
+                    _ => "".into()
                 };
-
-                let hover_text = format!(
-                    "<b>[{}, {}]</b> (-> [{}, {}])<br><b>Плотность: {}</b> игроков<br>{}",
-                    cell_x, cell_z,
-                    cell_x + (cell_size as i32) - 1,
-                    cell_z + (cell_size as i32) - 1,
-                    count,
-                    names_joined
-                );
-
-
-
-                hovertext_grid[z_idx][x_idx] = hover_text;
+                hover[r][c] = format!("N: {}<br>{}", cnt, n_list);
             }
         }
     }
-
-    let base_colorscale_rgb: Vec<String> = vec![
-        "rgb(255,255,204)".to_string(),
-        "rgb(255,237,160)".to_string(),
-        "rgb(254,217,118)".to_string(),
-        "rgb(254,178,76)".to_string(),
-        "rgb(253,141,60)".to_string(),
-        "rgb(252,78,42)".to_string(),
-        "rgb(227,26,28)".to_string(),
-        "rgb(189,0,38)".to_string(),
-        "rgb(128,0,38)".to_string()
-    ];
-
-    let n_colors = base_colorscale_rgb.len() as f64;
-    let base_colorscale_f: Vec<f64> = (0..base_colorscale_rgb.len())
-        .map(|i| (i as f64) / (n_colors - 1.0))
-        .collect();
-
-    Ok(ProcessedHeatmapData {
-        x_axis,
-        z_axis,
-        heatmap_grid,
-        hovertext_grid,
-        colorscale: combine_vectors(base_colorscale_f, base_colorscale_rgb),
-        zmax: max_count,
-    })
-}
-
-fn combine_vectors<F, S>(vec_f64: Vec<F>, vec_string: Vec<S>) -> Vec<(F, S)> {
-    vec_f64
-        .into_iter()
-        .zip(vec_string)
-        .collect()
+    let x_axis = (0..w).map(|i| min_x + (i as i32 * cell_size as i32)).collect();
+    let z_axis = (0..h).map(|i| min_z + (i as i32 * cell_size as i32)).collect();
+    let colors = vec![(0.0, "rgba(0,0,0,0)".into()), (0.2, "#ffffb2".into()), (1.0, "#bd0026".into())];
+    Ok(ProcessedHeatmapData { x_axis, z_axis, heatmap_grid: grid, hovertext_grid: hover, colorscale: colors, zmax: max_val })
 }

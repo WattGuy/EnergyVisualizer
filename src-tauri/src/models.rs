@@ -1,64 +1,7 @@
-use df_derive::ToDataFrame;
-use serde::{ Deserialize, Serialize };
-
-pub mod dataframe {
-    use polars::prelude::{ DataFrame, DataType, PolarsResult };
-
-    pub trait ToDataFrame {
-        fn to_dataframe(&self) -> PolarsResult<DataFrame>;
-        fn empty_dataframe() -> PolarsResult<DataFrame>;
-        fn schema() -> PolarsResult<Vec<(&'static str, DataType)>>;
-    }
-
-    pub trait Columnar: Sized {
-        fn columnar_to_dataframe(items: &[Self]) -> PolarsResult<DataFrame>;
-    }
-
-    pub trait ToDataFrameVec {
-        fn to_dataframe(&self) -> PolarsResult<DataFrame>;
-    }
-
-    impl<T> ToDataFrameVec for [T] where T: Columnar + ToDataFrame {
-        fn to_dataframe(&self) -> PolarsResult<DataFrame> {
-            if self.is_empty() {
-                return <T as ToDataFrame>::empty_dataframe();
-            }
-            <T as Columnar>::columnar_to_dataframe(self)
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct AppData {
-    pub regions: std::collections::HashMap<String, RegionData>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RegionData {
-    pub sections: Option<Vec<String>>,
-    pub players: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToDataFrame)]
-#[df_derive(trait = "crate::dataframe::ToDataFrame")]
-pub struct SectionPoint {
-    pub x: i32,
-    pub z: i32,
-    pub id: String,
-    pub p_type: String,
-    pub label: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToDataFrame)]
-#[df_derive(trait = "crate::dataframe::ToDataFrame")]
-pub struct PlayerPoint {
-    pub x: i32,
-    pub z: i32,
-    pub id: String,
-    pub p_type: String, 
-    pub label: String,
-    pub name: String,
-}
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use polars::prelude::*;
+use serde_yaml::Value as YamlValue;
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct ProcessedData {
@@ -67,36 +10,89 @@ pub struct ProcessedData {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct DataBounds {
+    pub min_x: i32, pub max_x: i32,
+    pub min_z: i32, pub max_z: i32,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ProcessedRegionsData {
     pub players_df: Vec<PlayerPoint>,
-    pub sections_df: Vec<SectionPoint>,
     pub region_centers_df: Vec<RegionCenter>,
     pub heatmap_data: RegionsHeatmap,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default, ToDataFrame)]
-#[df_derive(trait = "crate::dataframe::ToDataFrame")]
-pub struct RegionCenter {
-    pub id: String,
-    pub x: f64,
-    pub z: f64,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-pub struct RegionsHeatmap {
-    pub x_axis: Vec<i32>,
-    pub z_axis: Vec<i32>,
-    pub heatmap_grid: Vec<Vec<i32>>,
-    pub colorscale: Vec<(f64, String)>,
+    pub bounds: DataBounds,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct ProcessedHeatmapData {
-    pub x_axis: Vec<i32>,
-    pub z_axis: Vec<i32>,
+    pub x_axis: Vec<i32>, pub z_axis: Vec<i32>,
     pub heatmap_grid: Vec<Vec<f64>>,
     pub hovertext_grid: Vec<Vec<String>>,
     pub colorscale: Vec<(f64, String)>,
     pub zmax: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct RegionsHeatmap {
+    pub x_axis: Vec<i32>, pub z_axis: Vec<i32>,
+    // Используем f64, чтобы можно было писать NAN (пустоту)
+    pub heatmap_grid: Vec<Vec<f64>>,
+    // Текстовая сетка для ховера
+    pub hovertext_grid: Vec<Vec<String>>,
+    pub colorscale: Vec<(f64, String)>,
+    pub zmax: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SectionPoint {
+    pub x: i32, pub z: i32, pub id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct PlayerPoint {
+    pub x: f64, pub z: f64,
+    pub name: String, pub id: String,
+    pub driver: bool, pub label: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct RegionCenter {
+    pub id: String, pub x: f64, pub z: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AppData {
+    pub regions: Option<HashMap<String, RegionData>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RegionData {
+    pub sections: Option<Vec<String>>,
+    #[serde(default)]
+    pub players: YamlValue,
+}
+
+pub trait ToDataFrameVec {
+    fn to_dataframe(&self) -> Result<DataFrame, PolarsError>;
+}
+
+impl ToDataFrameVec for Vec<PlayerPoint> {
+    fn to_dataframe(&self) -> Result<DataFrame, PolarsError> {
+        let names: Vec<String> = self.iter().map(|p| p.name.clone()).collect();
+        let xs: Vec<f64> = self.iter().map(|p| p.x).collect();
+        let zs: Vec<f64> = self.iter().map(|p| p.z).collect();
+        df!("name" => names, "x" => xs, "z" => zs)
+    }
+}
+
+impl ToDataFrameVec for Vec<SectionPoint> {
+    fn to_dataframe(&self) -> Result<DataFrame, PolarsError> {
+        let ids: Vec<String> = self.iter().map(|p| p.id.clone()).collect();
+        let xs: Vec<i32> = self.iter().map(|p| p.x).collect();
+        let zs: Vec<i32> = self.iter().map(|p| p.z).collect();
+        let xs_f64: Vec<f64> = xs.iter().map(|&v| v as f64).collect();
+        let zs_f64: Vec<f64> = zs.iter().map(|&v| v as f64).collect();
+        df!("id" => ids, "x" => xs_f64, "z" => zs_f64, "x_int" => xs, "z_int" => zs)
+    }
 }
